@@ -1,10 +1,18 @@
+"""
+login.py - Titik masuk aplikasi Anies. Jalankan:  streamlit run login.py
+
+Alur: require_login() -> sidebar menu -> halaman (Home, Explore, Watchlist, Statistics, AI Recommendation)
+"""
+
 from pathlib import Path
 
 import streamlit as st
 
-from auth import require_login, logout_button, current_user
+from auth import current_user, logout_button, require_login
+from dashboard import page_ai, page_home, page_stats
+from search import get_catalog, page_search
+from watchlist import page_watchlist
 
-# logo.png diletakkan di folder yang sama dengan file ini
 LOGO_PATH = Path(__file__).parent / "logo.png"
 
 st.set_page_config(
@@ -13,28 +21,29 @@ st.set_page_config(
     layout="wide",
 )
 
-# Wajib dipanggil sebelum konten apa pun: jika belum login, tampil form login lalu berhenti.
+# Wajib sebelum konten apa pun: belum login -> tampil form login lalu berhenti.
 require_login()
 
 # ---- Mulai dari sini hanya dilihat user yang sudah login ----
 if LOGO_PATH.exists():
     st.sidebar.image(str(LOGO_PATH), width=120)
+else:
+    st.sidebar.markdown("## anies")
 logout_button()
 
-page = st.sidebar.radio("Menu", ["Home", "Explore", "Statistics", "AI Recommendation"])
+page = st.sidebar.radio("Menu", ["Home", "Explore", "Watchlist", "Statistics", "AI Recommendation"], key="menu")
 
-user = current_user()
-st.title(f"Halo, {user['username']}! 👋")
+catalog, source = get_catalog()
+st.sidebar.caption(f"Sumber data: {source}")
+st.sidebar.caption(f"Halo, {current_user()['username']} 👋")
 
 if page == "Home":
-    st.header("Temukan Anime Favoritmu.")
-    st.info("Dashboard: anime populer & skor tinggi dari MyAnimeList API.")
+    page_home(catalog)
 elif page == "Explore":
-    st.header("Jelajahi cerita tanpa batas.")
-    st.info("Pencarian, filter genre/tahun/skor, dan sorting.")
+    page_search(catalog, source)
+elif page == "Watchlist":
+    page_watchlist(catalog)
 elif page == "Statistics":
-    st.header("Dunia anime dalam angka.")
-    st.info("Grafik Plotly: jumlah anime per genre & skor vs popularitas.")
+    page_stats(catalog)
 else:
-    st.header("Cerita berikutnya, lebih personal.")
-    st.info("Rekomendasi berbasis Gemini API.")
+    page_ai(catalog)
