@@ -11,7 +11,7 @@ import streamlit as st
 from auth import current_user, logout_button, require_login
 from dashboard import page_ai, page_home, page_stats
 from search import get_catalog, page_search
-from watchlist import page_watchlist
+from watchlist import page_watchlist, show_flash
 
 LOGO_PATH = Path(__file__).parent / "logo.png"
 
@@ -23,6 +23,7 @@ st.set_page_config(
 
 # Wajib sebelum konten apa pun: belum login -> tampil form login lalu berhenti.
 require_login()
+show_flash()
 
 # ---- Mulai dari sini hanya dilihat user yang sudah login ----
 if LOGO_PATH.exists():
