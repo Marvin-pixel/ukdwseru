@@ -1,0 +1,3 @@
+#MAL_CLIENT_ID = ""
+#GEMINI_API_KEY = ""
+#GEMINI_MODEL = "gemini-3.5-flash"
