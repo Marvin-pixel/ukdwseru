@@ -7,24 +7,32 @@ Isi modul:
                  filter, dan merge sort (semuanya ditulis manual)
 3. UI Streamlit: halaman Explore (pencarian + filter + sorting + detail)
 
-Cara pakai di login.py:
-    from search import page_search
-    ...
-    elif page == "Explore":
-        page_search()
+Dipanggil dari login.py:  page_search(catalog, source)
 
-Client ID MyAnimeList disimpan di .streamlit/secrets.toml:
+Client ID MyAnimeList disimpan di config.py atau .streamlit/secrets.toml:
     MAL_CLIENT_ID = "isi_client_id_kamu"
-Jika kosong / API gagal, aplikasi memakai data contoh (mode demo).
+Semua data anime (termasuk tanggal rilis) diambil langsung dari MyAnimeList API;
+tidak ada data contoh. Jika Client ID kosong / API gagal, aplikasi menampilkan pesan error.
 """
 
+import html
+import io
+import re
+import runpy
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
 import requests
 import streamlit as st
+
+from auth import _stretch
+from watchlist import dialog_watch_button, toggle_watch, watch_label, watched_ids
 
 MAL_API = "https://api.myanimelist.net/v2"
 FIELDS = (
     "id,title,main_picture,alternative_titles,start_date,synopsis,mean,rank,"
-    "popularity,genres,num_episodes,status,studios,media_type,start_season"
+    "popularity,genres,num_episodes,status,studios,media_type,start_season,broadcast"
 )
 STATUS_ID = {
     "finished_airing": "Selesai tayang",
@@ -38,15 +46,82 @@ MIN_QUERY_API = 3  # MyAnimeList mensyaratkan kata kunci minimal 3 karakter
 # =====================================================================
 # 1. DATA
 # =====================================================================
-def _secret(name: str) -> str:
+CONFIG_PATH = Path(__file__).parent / "config.py"
+
+
+def _config_values() -> dict:
+    """Baca config.py langsung dari file (selalu terbaru, tanpa perlu restart)."""
+    if not CONFIG_PATH.exists():
+        return {}
     try:
-        return st.secrets[name]
+        return runpy.run_path(str(CONFIG_PATH))
+    except Exception:
+        return {}
+
+
+def _secret(name: str) -> str:
+    """Ambil kunci dari config.py dulu; kalau kosong, coba .streamlit/secrets.toml."""
+    value = str(_config_values().get(name, "") or "").strip().strip("\"'")
+    if value:
+        return value
+    try:
+        return str(st.secrets[name])
     except Exception:
         return ""
 
 
+def config_report() -> str:
+    """Penjelasan singkat kenapa key belum terbaca (untuk pesan peringatan)."""
+    if not CONFIG_PATH.exists():
+        return f"File config.py TIDAK ditemukan di folder `{CONFIG_PATH.parent}`."
+    try:
+        values = runpy.run_path(str(CONFIG_PATH))
+    except Exception as e:
+        return f"config.py ada tapi error: {e}"
+    if not str(values.get("MAL_CLIENT_ID", "")).strip():
+        return (f"config.py ditemukan (`{CONFIG_PATH}`) tetapi MAL_CLIENT_ID masih kosong. "
+                "Isi lalu tekan Ctrl+S.")
+    return "Key terisi tetapi tidak terbaca."
+
+
 def get_client_id() -> str:
     return str(_secret("MAL_CLIENT_ID")).strip()
+
+
+BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+HARI = {"monday": "Senin", "tuesday": "Selasa", "wednesday": "Rabu", "thursday": "Kamis",
+        "friday": "Jumat", "saturday": "Sabtu", "sunday": "Minggu"}
+SEASON_ID = {"winter": "Musim Dingin", "spring": "Musim Semi", "summer": "Musim Panas",
+             "fall": "Musim Gugur"}
+
+
+def fmt_date(value: str) -> str:
+    """'2026-10-05' -> '5 Okt 2026'. MyAnimeList kadang hanya punya tahun atau tahun-bulan."""
+    if not value:
+        return "Belum ada jadwal"
+    parts = value.split("-")
+    try:
+        if len(parts) >= 3:
+            return f"{int(parts[2])} {BULAN[int(parts[1]) - 1]} {int(parts[0])}"
+        if len(parts) == 2:
+            return f"{BULAN[int(parts[1]) - 1]} {int(parts[0])}"
+        return str(int(parts[0]))
+    except (ValueError, IndexError):
+        return value
+
+
+def fmt_broadcast(node: dict | None) -> str:
+    """Jadwal tayang mingguan dari MyAnimeList, mis. 'Sabtu 23:00 JST'."""
+    if not node:
+        return ""
+    day = HARI.get(node.get("day_of_the_week", ""), "")
+    return f"{day} {node.get('start_time', '')} JST".strip() if day else ""
+
+
+def current_season(today: date | None = None) -> tuple[int, str]:
+    """Musim anime saat ini (winter Jan-Mar, spring Apr-Jun, summer Jul-Sep, fall Okt-Des)."""
+    today = today or date.today()
+    return today.year, ("winter", "spring", "summer", "fall")[(today.month - 1) // 3]
 
 
 def normalize_mal(node: dict) -> dict:
@@ -71,6 +146,8 @@ def normalize_mal(node: dict) -> dict:
         "studio": ", ".join(s["name"] for s in node.get("studios", [])) or "-",
         "type": (node.get("media_type") or "-").upper(),
         "year": int(start[:4]) if start[:4].isdigit() else season.get("year"),
+        "start_date": start,
+        "broadcast": fmt_broadcast(node.get("broadcast")),
     }
 
 
@@ -110,46 +187,38 @@ def api_search(client_id: str, query: str) -> list[dict]:
     return [normalize_mal(i["node"]) for i in data.get("data", [])]
 
 
-# Data contoh agar aplikasi tetap jalan tanpa Client ID
-_SAMPLE = [
-    ("Sousou no Frieren", "Frieren: Beyond Journey's End", 9.3, 1, 30, ["Adventure", "Drama", "Fantasy"], 28, 2023, "Madhouse"),
-    ("Fullmetal Alchemist: Brotherhood", "", 9.1, 2, 3, ["Action", "Adventure", "Drama", "Fantasy"], 64, 2009, "Bones"),
-    ("Steins;Gate", "", 9.07, 3, 13, ["Drama", "Sci-Fi", "Suspense"], 24, 2011, "White Fox"),
-    ("Gintama", "", 8.9, 8, 31, ["Action", "Comedy", "Sci-Fi"], 367, 2006, "Sunrise"),
-    ("Kusuriya no Hitorigoto", "The Apothecary Diaries", 8.87, 12, 40, ["Drama", "Mystery"], 24, 2023, "OLM"),
-    ("Shingeki no Kyojin", "Attack on Titan", 8.57, 100, 1, ["Action", "Drama", "Suspense"], 25, 2013, "Wit Studio"),
-    ("Kimetsu no Yaiba", "Demon Slayer", 8.4, 180, 5, ["Action", "Fantasy"], 26, 2019, "ufotable"),
-    ("One Piece", "", 8.73, 40, 17, ["Action", "Adventure", "Fantasy"], 1100, 1999, "Toei Animation"),
-    ("Jujutsu Kaisen", "", 8.5, 120, 4, ["Action", "Fantasy"], 24, 2020, "MAPPA"),
-    ("Death Note", "", 8.62, 70, 2, ["Mystery", "Supernatural", "Suspense"], 37, 2006, "Madhouse"),
-    ("Spy x Family", "", 8.6, 90, 8, ["Action", "Comedy"], 12, 2022, "Wit Studio"),
-    ("Kaguya-sama wa Kokurasetai", "Kaguya-sama: Love is War", 8.4, 190, 38, ["Comedy", "Romance"], 12, 2019, "A-1 Pictures"),
-    ("Violet Evergarden", "", 8.5, 130, 27, ["Drama", "Fantasy"], 13, 2018, "Kyoto Animation"),
-    ("Clannad: After Story", "", 8.9, 9, 42, ["Drama", "Romance", "Slice of Life"], 24, 2008, "Kyoto Animation"),
-]
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_season(client_id: str, year: int, season: str, limit: int = 12) -> list[dict]:
+    """Anime yang tayang pada musim tertentu, langsung dari MyAnimeList (dengan tanggal rilis)."""
+    data = _mal_get(client_id, f"/anime/season/{year}/{season}",
+                    {"sort": "anime_num_list_users", "limit": limit, "fields": FIELDS})
+    return [normalize_mal(i["node"]) for i in data.get("data", [])]
 
 
-def sample_catalog() -> list[dict]:
-    return [
-        {"id": -i, "title": t, "title_en": en, "title_jp": "", "image": None,
-         "synopsis": "Data contoh (mode demo). Isi MAL_CLIENT_ID untuk data asli.",
-         "score": s, "rank": r, "popularity": p, "genres": g, "episodes": e,
-         "status": "Selesai tayang", "studio": studio, "type": "TV", "year": y}
-        for i, (t, en, s, r, p, g, e, y, studio) in enumerate(_SAMPLE, start=1)
-    ]
+def get_season() -> tuple[list[dict], str]:
+    """Mengembalikan (anime musim ini, label musim). Gagal -> daftar kosong, tanpa menghentikan app."""
+    year, season = current_season()
+    label = f"{SEASON_ID[season]} {year}"
+    client_id = get_client_id()
+    if not client_id:
+        return [], label
+    try:
+        return load_season(client_id, year, season), label
+    except requests.RequestException:
+        return [], label
 
 
 def get_catalog() -> tuple[list[dict], str]:
-    """Mengembalikan (katalog, nama_sumber). Gagal/kosong -> data contoh."""
+    """Mengembalikan (katalog, nama_sumber) dari MyAnimeList API. Gagal -> tampil error, app berhenti."""
     client_id = get_client_id()
     if not client_id:
-        st.warning("MAL_CLIENT_ID belum diatur - mode demo dengan data contoh.")
-        return sample_catalog(), "Data contoh"
+        st.error(f"MAL_CLIENT_ID belum diisi, jadi data anime tidak bisa diambil. {config_report()}")
+        st.stop()
     try:
         return load_catalog(client_id), "MyAnimeList API v2"
     except requests.RequestException as e:
-        st.warning(f"MyAnimeList API gagal ({e}). Periksa Client ID. Memakai data contoh.")
-        return sample_catalog(), "Data contoh"
+        st.error(f"MyAnimeList API gagal ({e}). Periksa Client ID dan koneksi internet.")
+        st.stop()
 
 
 # =====================================================================
@@ -194,84 +263,49 @@ def _token_score(a: dict, t: str) -> int:
         elif t in text:
             best = max(best, 40)                               # ada di dalam judul
     if best == 0:
-        if any(t in g.lower() for g in a["genres"]):
-            best = 20                                          # cocok genre
-        elif t in a["studio"].lower():
-            best = 15                                          # cocok studio
+        for g in a.get("genres", []):
+            gl = g.lower()
+            if gl == t or gl.startswith(t):
+                best = max(best, 30)                           # genre
+        if best == 0 and t in a.get("studio", "").lower():
+            best = 25                                          # studio
+        if best == 0 and t in set(re.findall(r"[a-z0-9]+", a.get("synopsis", "").lower())):
+            best = 10                                          # kata di sinopsis
     return best
 
 
-def relevance(a: dict, tokens: list[str]) -> int:
-    """Semua kata harus cocok (AND). Skor akhir = jumlah skor tiap kata."""
-    total = 0
-    for t in tokens:
-        s = _token_score(a, t)
-        if s == 0:
-            return 0
-        total += s
-    return total
-
-
-def linear_search(items: list[dict], keyword: str, always_include=frozenset()) -> list[dict]:
+def linear_search(items: list[dict], query: str, remote_ids: set | None = None,
+                  require_all: bool = True) -> list[dict]:
     """
-    Linear search O(n): periksa anime satu per satu, beri skor relevansi,
-    lalu urutkan dari yang paling relevan.
-
-    always_include: id anime hasil API yang tetap ditampilkan walau judulnya
-    tidak mengandung kata kunci (MAL juga mencari lewat sinonim).
+    Linear search berbobot: setiap anime diberi skor relevansi (judul > genre > studio > sinopsis),
+    lalu diurutkan dengan merge sort. require_all=True -> semua kata harus cocok.
     """
-    tokens = keyword.lower().split()
+    tokens = re.findall(r"\w+", query.lower())
     if not tokens:
         return list(items)
-
-    scored = []
+    remote_ids = remote_ids or set()
+    rows = []
     for a in items:
-        s = relevance(a, tokens)
-        if s == 0 and a["id"] in always_include:
-            s = 5
-        if s > 0:
-            scored.append({"score": s, "anime": a})
-
-    scored = merge_sort(scored, lambda r: r["score"], reverse=True)
-    return [r["anime"] for r in scored]
-
-
-def build_title_index(items: list[dict]) -> list[dict]:
-    """Index judul terurut A-Z (prasyarat binary search)."""
-    rows = [{"key": a["title"].lower(), "anime": a} for a in items]
-    return merge_sort(rows, lambda r: r["key"])
+        scores = [_token_score(a, t) for t in tokens]
+        ok = all(s > 0 for s in scores) if require_all else any(s > 0 for s in scores)
+        total = sum(scores) if ok else (1 if a["id"] in remote_ids else 0)
+        if total:
+            rows.append({"key": (total, a["score"]), "anime": a})
+    rows = merge_sort(rows, lambda r: r["key"], reverse=True)
+    return [r["anime"] for r in rows]
 
 
-def binary_search_prefix(index: list[dict], prefix: str) -> list[dict]:
-    """
-    Binary search O(log n) untuk menemukan posisi pertama judul yang
-    berawalan `prefix`, lalu kumpulkan semua judul berawalan sama.
-    Dipakai untuk saran judul ("Mungkin maksud kamu").
-    """
-    p = prefix.strip().lower()
-    if not p:
-        return []
-    lo, hi = 0, len(index)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if index[mid]["key"] < p:
-            lo = mid + 1
-        else:
-            hi = mid
-    out = []
-    while lo < len(index) and index[lo]["key"].startswith(p):
-        out.append(index[lo]["anime"])
-        lo += 1
-    return out
-
-
-def filter_anime(items, genres=(), year_range=None, min_score=0.0) -> list[dict]:
-    """Saring berdasarkan genre (harus memuat semua genre pilihan), tahun, skor."""
+def filter_anime(items: list[dict], genres: list, yr: tuple, min_score: float,
+                 match_all: bool = True) -> list[dict]:
+    """Filter genre (semua / salah satu), rentang tahun, dan skor minimum."""
     out = []
     for a in items:
-        if genres and not all(g in a["genres"] for g in genres):
-            continue
-        if year_range and a["year"] and not (year_range[0] <= a["year"] <= year_range[1]):
+        if genres:
+            have = set(a["genres"])
+            ok = all(g in have for g in genres) if match_all else any(g in have for g in genres)
+            if not ok:
+                continue
+        if a["year"] and not (yr[0] <= a["year"] <= yr[1]):
             continue
         if a["score"] < min_score:
             continue
@@ -280,34 +314,124 @@ def filter_anime(items, genres=(), year_range=None, min_score=0.0) -> list[dict]
 
 
 def genre_counts(items: list[dict]) -> dict:
-    """Jumlah anime per genre (dictionary)."""
-    c = {}
+    """Dictionary penghitung frekuensi genre."""
+    counts: dict[str, int] = {}
     for a in items:
         for g in a["genres"]:
-            c[g] = c.get(g, 0) + 1
-    return c
+            counts[g] = counts.get(g, 0) + 1
+    return counts
 
 
-RELEVANCE = "Paling relevan"
+def build_title_index(items: list[dict]) -> list[dict]:
+    """Indeks judul terurut (untuk binary search)."""
+    return merge_sort([{"t": a["title"].lower(), "anime": a} for a in items], lambda r: r["t"])
+
+
+def binary_search_prefix(index: list[dict], prefix: str) -> list[dict]:
+    """Binary search: cari posisi pertama judul >= prefix, lalu kumpulkan yang berawalan sama."""
+    p = prefix.lower()
+    lo, hi = 0, len(index)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if index[mid]["t"] < p:
+            lo = mid + 1
+        else:
+            hi = mid
+    out = []
+    while lo < len(index) and index[lo]["t"].startswith(p):
+        out.append(index[lo]["anime"])
+        lo += 1
+    return out
+
+
+BIG = 10 ** 9
 SORTS = {
-    RELEVANCE: None,
+    "Paling relevan": None,
+    "Paling populer": (lambda a: a["popularity"] or BIG, False),
     "Skor tertinggi": (lambda a: a["score"], True),
-    "Paling populer": (lambda a: a["popularity"] or 10**9, False),
-    "Peringkat terbaik": (lambda a: a["rank"] or 10**9, False),
-    "Terbaru": (lambda a: a["year"] or 0, True),
-    "Judul A-Z": (lambda a: a["title"].lower(), False),
+    "Peringkat terbaik": (lambda a: a["rank"] or BIG, False),
+    "Terbaru": (lambda a: a["start_date"] or str(a["year"] or ""), True),
 }
 
 
 # =====================================================================
-# 3. UI STREAMLIT
+# 3. EKSPOR EXCEL
 # =====================================================================
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def to_excel(items: list[dict], note: str = "") -> bytes:
+    """Sheet 'Anime' (hasil) + sheet 'Ringkasan' (filter, jumlah, rata-rata, genre terbanyak)."""
+    df = pd.DataFrame([{
+        "Judul": a["title"], "Genre": ", ".join(a["genres"]), "Skor": a["score"],
+        "Peringkat": a["rank"], "Popularitas": a["popularity"], "Episode": a["episodes"],
+        "Status": a["status"], "Studio": a["studio"], "Tahun": a["year"],
+        "Tanggal rilis": fmt_date(a["start_date"]) if a["start_date"] else "",
+    } for a in items])
+    scores = [a["score"] for a in items if a["score"]]
+    counts = genre_counts(items)
+    top_genre = max(counts, key=counts.get) if counts else "-"
+    summary = pd.DataFrame({
+        "Ringkasan": ["Filter/pencarian", "Jumlah hasil", "Skor rata-rata", "Genre terbanyak"],
+        "Nilai": [note or "-", len(items),
+                  round(sum(scores) / len(scores), 2) if scores else 0, top_genre],
+    })
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.to_excel(w, sheet_name="Anime", index=False)
+        summary.to_excel(w, sheet_name="Ringkasan", index=False)
+    return buf.getvalue()
+
+
+# =====================================================================
+# 4. UI STREAMLIT
+# =====================================================================
+def go_to(menu: str, **state):
+    """Dipakai sebagai on_click: pindah menu + isi state widget halaman tujuan."""
+    st.session_state["menu"] = menu
+    st.session_state.update(state)
+
+
+def push_history(q: str):
+    """STACK riwayat pencarian: setiap pencarian baru di-push."""
+    q = q.strip()
+    stack = st.session_state.setdefault("search_stack", [])
+    if q and (not stack or stack[-1] != q):
+        stack.append(q)
+
+
+def _on_query_change():
+    push_history(st.session_state.get("explore_q", ""))
+
+
+def _go_back():
+    """Tombol Kembali: pop pencarian terakhir, tampilkan yang sebelumnya."""
+    stack = st.session_state.get("search_stack", [])
+    if stack:
+        stack.pop()
+    st.session_state["explore_q"] = stack[-1] if stack else ""
+
+
+def similar_anime(a: dict, pool: list[dict], n: int = 3) -> list[dict]:
+    """Anime sebanding dari data lokal: paling banyak genre sama, lalu skor tertinggi."""
+    mine = set(a["genres"])
+    rows = []
+    for b in pool:
+        if b["id"] == a["id"]:
+            continue
+        overlap = len(mine & set(b["genres"]))
+        if overlap:
+            rows.append({"rank": overlap * 100 + b["score"], "anime": b})
+    rows = merge_sort(rows, lambda r: r["rank"], reverse=True)
+    return [r["anime"] for r in rows[:n]]
+
+
 @st.dialog("Detail anime", width="large")
-def show_detail(a: dict):
+def show_detail(a: dict, pool: list[dict]):
     c1, c2 = st.columns([1, 2])
     with c1:
         if a["image"]:
-            st.image(a["image"], width=220)
+            st.image(a["image"])
         else:
             st.markdown("## 🎬")
     with c2:
@@ -321,39 +445,74 @@ def show_detail(a: dict):
         m[2].metric("Popularitas", f"#{a['popularity']}" if a["popularity"] else "-")
         st.markdown(f"**Tipe:** {a['type']} · **Episode:** {a['episodes'] or '?'} · "
                     f"**Tahun:** {a['year'] or '-'}")
+        st.markdown(f"**Tanggal rilis:** {fmt_date(a['start_date'])}"
+                    + (f" · **Jadwal tayang:** {a['broadcast']}" if a["broadcast"] else ""))
         st.markdown(f"**Studio:** {a['studio']} · **Status:** {a['status']}")
     st.markdown("**Sinopsis**")
     st.write(a["synopsis"] or "Tidak ada sinopsis.")
 
+    dialog_watch_button(a)
+    st.button("✨ Suka cerita seperti ini? Cari rekomendasi AI", key=f"dlg-ai-{a['id']}",
+              on_click=go_to, args=("AI Recommendation",), kwargs={"ai_genres": a["genres"]},
+              **_stretch())
 
-def render_cards(items: list[dict], prefix: str, cols: int = 3):
+    mirip = similar_anime(a, pool)
+    if mirip:
+        st.markdown("**Cerita lain untuk kamu**")
+        for col, b in zip(st.columns(len(mirip)), mirip):
+            with col:
+                if b["image"]:
+                    st.image(b["image"])
+                st.caption(f"**{b['title']}**  \n⭐ {b['score'] or '-'}")
+
+
+def _poster_html(a: dict) -> str:
+    badge = f"<span class='pc-badge'>★ {a['score']:.1f}</span>" if a["score"] else ""
+    img = (f"<img src='{html.escape(a['image'])}' loading='lazy'>" if a["image"]
+           else "<div class='noimg'>🎬</div>")
+    genres = html.escape(" · ".join(a["genres"][:2]) or "-")
+    when = fmt_date(a["start_date"]) if a["start_date"] else (a["year"] or "-")
+    meta = html.escape(f"{a['type']} · {when}")
+    return (f"<div class='pc'><div class='pc-img'>{img}{badge}</div>"
+            f"<div class='pc-title'>{html.escape(a['title'])}</div>"
+            f"<div class='pc-meta'>{genres}</div><div class='pc-meta'>{meta}</div></div>")
+
+
+def render_cards(items: list[dict], prefix: str, pool: list[dict] | None = None, cols: int = 4):
+    """Kartu poster + tombol Lihat detail + tombol Watchlist."""
+    pool = pool if pool is not None else items
+    ids = watched_ids()
     for i in range(0, len(items), cols):
         row = st.columns(cols)
         for col, a in zip(row, items[i:i + cols]):
-            with col, st.container(border=True):
-                if a["image"]:
-                    st.image(a["image"], width=180)
-                else:
-                    st.markdown("### 🎬")
-                st.markdown(f"**{a['title']}**")
-                st.caption(f"⭐ {a['score'] or '-'} · {a['type']} · {a['year'] or '-'}")
-                st.caption(" · ".join(a["genres"][:3]) or "-")
-                if st.button("Lihat detail", key=f"{prefix}-{a['id']}"):
-                    show_detail(a)
+            with col:
+                st.markdown(_poster_html(a), unsafe_allow_html=True)
+                if st.button("Lihat detail", key=f"{prefix}-{a['id']}", **_stretch()):
+                    show_detail(a, pool)
+                st.button(watch_label(a["id"], ids), key=f"{prefix}-wl-{a['id']}",
+                          on_click=toggle_watch, args=(a,), **_stretch())
 
 
-def page_search():
-    """Halaman Explore: pencarian + filter + sorting + detail."""
-    catalog, source = get_catalog()
-    st.sidebar.caption(f"Sumber data: {source}")
-
+def page_search(catalog: list[dict], source: str):
+    """Halaman Explore: pencarian + filter + sorting + detail + riwayat (stack) + ekspor Excel."""
+    st.markdown("<div class='eyebrow'>SELURUH DUNIA ANIME</div>", unsafe_allow_html=True)
     st.title("Jelajahi cerita tanpa batas.")
-    q = st.text_input("Cari judul, genre, atau studio", placeholder="Contoh: Frieren").strip()
+    st.caption("Dari petualangan epik sampai kisah sehari-hari. Anime berikutnya menantimu.")
 
-    # --- Gabungkan katalog lokal + hasil pencarian API (tanpa duplikat, kunci = id)
+    stack = st.session_state.get("search_stack", [])
+    box = st.columns([6, 1.2, 1.2] if stack else [6, 1.2])
+    q = box[0].text_input("Cari", key="explore_q", label_visibility="collapsed",
+                          placeholder="Cari judul anime, genre, atau studio...",
+                          on_change=_on_query_change).strip()
+    box[1].button("Cari anime", type="primary", **_stretch())
+    if stack:
+        box[2].button("← Kembali", on_click=_go_back, **_stretch(),
+                      help=f"Riwayat: {' › '.join(stack[-5:])}")
+
+    # --- Katalog lokal + hasil pencarian API (tanpa duplikat, kunci = id)
     pool = {a["id"]: a for a in catalog}
     remote_ids = set()
-    if len(q) >= MIN_QUERY_API and source.startswith("MyAnimeList"):
+    if len(q) >= MIN_QUERY_API:
         try:
             for a in api_search(get_client_id(), q):
                 remote_ids.add(a["id"])
@@ -362,8 +521,7 @@ def page_search():
             st.warning(f"Pencarian API gagal, memakai data lokal. ({e})")
     pool = list(pool.values())
 
-    # --- Panel filter
-    left, right = st.columns([1, 3])
+    left, right = st.columns([1, 3.2])
     years = [a["year"] for a in pool if a["year"]] or [1990, 2026]
     y_min, y_max = min(years), max(years)
     with left, st.container(border=True):
@@ -371,7 +529,10 @@ def page_search():
         genres = st.multiselect("Genre", sorted(genre_counts(pool)))
         yr = st.slider("Tahun rilis", y_min, y_max, (y_min, y_max)) if y_min < y_max else (y_min, y_max)
         min_score = st.slider("Skor minimum", 0.0, 10.0, 0.0, 0.1)
-        sort_by = st.selectbox("Urutkan", list(SORTS))
+
+    with right:
+        top = st.columns([3, 1.3, 2])
+        sort_by = top[2].selectbox("Urutkan", list(SORTS), label_visibility="collapsed")
 
     # --- Searching -> Filtering -> Sorting
     result = linear_search(pool, q, remote_ids)
@@ -380,9 +541,11 @@ def page_search():
         keyfn, rev = SORTS[sort_by]
         result = merge_sort(result, keyfn, rev)
 
-    # --- Tampilkan hasil
     with right:
-        st.markdown(f"**{len(result):,} anime ditemukan**")
+        top[0].markdown(f"**{len(result):,} anime ditemukan**")
+        note = f"kata kunci='{q}', genre={genres or 'semua'}, tahun={yr}, skor>={min_score}"
+        top[1].download_button("⬇️ Ekspor Excel", to_excel(result, note), "anies_hasil.xlsx",
+                               XLSX_MIME, disabled=not result, **_stretch())
 
         if not result:
             st.info("Tidak ada hasil. Coba kata kunci lain atau longgarkan filter.")
@@ -392,9 +555,9 @@ def page_search():
                     st.markdown("**Mungkin maksud kamu:** " + ", ".join(a["title"] for a in saran))
             return
 
-        pages = -(-len(result) // PER_PAGE)  # pembulatan ke atas
+        pages = -(-len(result) // PER_PAGE)
         page = st.number_input("Halaman", 1, pages, 1) if pages > 1 else 1
         start = (page - 1) * PER_PAGE
-        render_cards(result[start:start + PER_PAGE], "exp")
+        render_cards(result[start:start + PER_PAGE], "exp", pool=pool, cols=4)
         st.caption(f"Menampilkan {start + 1}-{min(start + PER_PAGE, len(result))} "
                    f"dari {len(result):,} anime · halaman {page}/{pages}")
