@@ -1,0 +1,6 @@
+streamlit>=1.49
+pandas
+plotly
+openpyxl
+requests
+google-genai
